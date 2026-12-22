@@ -1,0 +1,172 @@
+// Check the version actually shipped by Pages, without executing any site JS.
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const { parse } = require("parse5");
+// Inspect text nodes in the page body. Do not interpret metadata, scripts
+// or stylesheets as user-facing copy.
+function pageText(node) {
+  if (node.nodeName === "#text") return node.value;
+  if (["head", "style", "script", "template"].includes(node.nodeName))
+    return "";
+  return (node.childNodes || []).map(pageText).join(" ");
+}
+const dir = path.join(__dirname, "../docs");
+const base = "https://elreco.github.io/opendive/";
+const read = (f) => fs.readFileSync(path.join(dir, f), "utf8");
+const releases = "https://github.com/elreco/opendive/releases";
+const readme = read("../README.md");
+assert(
+  readme.includes("](" + releases + ")"),
+  "Link to the full release history in the README",
+);
+assert.doesNotMatch(
+  readme,
+  /^#{1,6} +what['’]s new\b/im,
+  "Keep release notes in GitHub Releases",
+);
+const manifest = read("sitemap.xml");
+assert.match(read("indexnow.txt").trim(), /^[a-f0-9]{32}$/);
+const sitemap = [...manifest.matchAll(/<loc>(.*?)<\/loc>/g)].map((m) => m[1]);
+const pages = new Map(),
+  titles = new Set(),
+  descriptions = new Set();
+for (const file of fs.readdirSync(dir, { recursive: true })) {
+  if (path.basename(file) !== "index.html") continue;
+  const url = base + file.replaceAll("\\", "/").slice(0, -10);
+  const html = read(file);
+  const visible = pageText(parse(html));
+  assert(visible.includes("Cua Driver"), file + " missing driver information");
+  assert(!/\bxdotool\b/i.test(visible), file + " outdated input instructions");
+  const one = (regex) => {
+    const hits = [...html.matchAll(regex)];
+    assert.equal(hits.length, 1, file + " " + regex);
+    return hits[0][1];
+  };
+  const canonical = one(/<link\s+rel="canonical"\s+href="([^"]+)"/g);
+  assert.equal(canonical, url);
+  assert.equal(one(/property="og:url"\s+content="([^"]+)"/g), url);
+  const title = one(/<title>(.+?)<\/title>/g);
+  const desc = one(/name="description"\s+content="([^"]+)"/g);
+  assert(
+    !titles.has(title) && !descriptions.has(desc),
+    file + " duplicate metadata",
+  );
+  titles.add(title);
+  descriptions.add(desc);
+  one(/<h1(?:\s[^>]*)?>/g);
+  assert(!/noindex/i.test(html), file);
+  const graph = [
+    ...html.matchAll(
+      /<script type="application\/ld\+json">([\s\S]*?)<\/script>/g,
+    ),
+  ].flatMap(([, body]) => {
+    const doc = JSON.parse(body);
+    return doc["@graph"] || [doc];
+  });
+  const page = graph.find((n) => n["@id"] === url + "#page" && n.isPartOf);
+  assert(page && page.url === url, file + " missing page entity");
+  if (file === path.join("download", "index.html")) {
+    const version = require("../package.json").version;
+    const tags = [...html.matchAll(/href="([^"]+\/releases\/tag\/[^"]+)"/g)];
+    assert(tags.length, "Missing release notes on the download page");
+    for (const [, href] of tags) {
+      assert.equal(
+        href,
+        releases + "/tag/v" + version,
+        "Link release notes to the version offered for download",
+      );
+    }
+    const items = page.mainEntity.itemListElement;
+    assert.equal(items.length, 12);
+    assert.equal(new Set(items.map((item) => item.url)).size, 12);
+    for (const i of items) {
+      assert(i.url.includes("/v" + version + "/"), i.url);
+      assert(html.includes('href="' + i.url + '"'), "Missing link: " + i.url);
+    }
+  }
+  for (const node of graph.flatMap((entry) => [entry, entry.video])) {
+    if (node?.["@type"] !== "VideoObject") continue;
+    assert.match(
+      node.uploadDate,
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/,
+      file + " needs a video upload time with timezone",
+    );
+    if (!url.startsWith(base + "demo/")) continue;
+    assert(
+      html.includes("<video") &&
+        manifest.includes(node.contentUrl) &&
+        node.transcript.length > 20,
+      file,
+    );
+  }
+  const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(ids.length, new Set(ids).size, file + " duplicate id");
+  const refs = [
+    ...html.matchAll(
+      /<(a|img|link|use|script|source|track|video)\s[^>]*?\b(?:href|src|poster)="([^"]+)"/g,
+    ),
+  ].map(([, tag, href]) => ({ tag, dest: new URL(href, url) }));
+  refs.push({
+    tag: "meta",
+    dest: new URL(one(/property="og:image"\s+content="([^"]+)"/g)),
+  });
+  pages.set(url, { ids, refs, html });
+}
+assert.deepEqual([...pages.keys()].sort(), sitemap.sort());
+const guide = read("llms.txt");
+for (const url of sitemap)
+  assert(guide.includes("(" + url + ")"), "Missing from llms.txt: " + url);
+const visited = new Set();
+let count = 0;
+function visit(url) {
+  if (visited.has(url)) return;
+  visited.add(url);
+  for (const { tag, dest } of pages.get(url).refs) {
+    if (dest.origin !== new URL(base).origin) continue;
+    assert(dest.href.startsWith(base), dest.href);
+    const anchor = dest.hash.slice(1);
+    dest.hash = "";
+    dest.search = "";
+    const target = dest.href;
+    count++;
+    if (pages.has(target)) {
+      if (anchor)
+        assert(
+          pages.get(target).ids.includes(decodeURIComponent(anchor)),
+          url + " -> " + target + "#" + anchor,
+        );
+      if (tag === "a") visit(target);
+    } else {
+      const rel = decodeURIComponent(target.slice(base.length));
+      assert(
+        !target.endsWith("/") && fs.existsSync(path.join(dir, rel)),
+        url + " -> " + target,
+      );
+    }
+  }
+}
+visit(base);
+assert.equal(
+  visited.size,
+  pages.size,
+  "Pages unreachable through regular links",
+);
+for (const url of [base, base + "fr/"]) {
+  for (const key of ["fr", "en", "x-default"])
+    assert(
+      pages
+        .get(url)
+        .html.includes(
+          'hreflang="' +
+            key +
+            '" href="' +
+            base +
+            (key === "fr" ? "fr/" : "") +
+            '"',
+        ),
+    );
+}
+console.log(
+  count + " local references checked across " + visited.size + " linked pages",
+);
